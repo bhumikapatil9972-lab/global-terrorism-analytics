@@ -1,17 +1,24 @@
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.model_selection import train_test_split
-from sklearn.metrics import (
-    accuracy_score,
-    f1_score,
-    confusion_matrix,
-)
-import matplotlib.pyplot as plt
 import warnings
 from pathlib import Path
 
+import circlify
+import numpy as np
 import pandas as pd
 import plotly.express as px
+import plotly.graph_objects as go
 import streamlit as st
+from sklearn.dummy import DummyClassifier
+from sklearn.metrics import (
+    accuracy_score,
+    classification_report,
+    confusion_matrix,
+    f1_score,
+)
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import OrdinalEncoder
+
+# All ML algorithms live in ml_algorithms.py (same folder as this file)
+from ml_algorithms import ALGORITHMS
 
 warnings.filterwarnings("ignore", category=FutureWarning)
 
@@ -113,7 +120,7 @@ csv_path = find_csv()
 if csv_path is None:
     st.error(
         f"No CSV file found in:\n\n`{BASE_DIR}`\n\n"
-        "Place your dataset (e.g. `globalterrorism.csv`) in the same folder as `dashboard.py`."
+        "Place your dataset (e.g. `globalterrorism.csv`) in the same folder as `dashboard_v2.py`."
     )
     st.stop()
 
@@ -176,6 +183,152 @@ k4.metric("Countries affected", f"{fdf['Country'].nunique():,}")
 st.divider()
 
 # ------------------------------------------------------------
+# MACHINE-LEARNING HELPERS (shared by every algorithm in ml_algorithms.py)
+# ------------------------------------------------------------
+# ML-HELPERS-START
+ML_FEATURES = ["Year", "Month", "Country", "Region", "Target", "Weapon"]
+ML_TARGET = "AttackType"
+CATEGORICAL = ["Country", "Region", "Target", "Weapon"]
+NUMERIC = ["Year", "Month"]
+
+
+@st.cache_resource(show_spinner="Preparing data...")
+def prepare_data(_df):
+    """80/20 stratified split + encoding. Shared by all algorithms."""
+    ml_df = _df[ML_FEATURES + [ML_TARGET]].copy()
+    ml_df = ml_df[ml_df[ML_TARGET].notna() & (ml_df[ML_TARGET] != "Unknown")].copy()
+
+    train_idx, test_idx = train_test_split(
+        ml_df.index, test_size=0.20, random_state=42, stratify=ml_df[ML_TARGET]
+    )
+    train_df, test_df = ml_df.loc[train_idx].copy(), ml_df.loc[test_idx].copy()
+
+    enc = OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1)
+    train_df[CATEGORICAL] = enc.fit_transform(train_df[CATEGORICAL])
+    test_df[CATEGORICAL] = enc.transform(test_df[CATEGORICAL])
+
+    for col in NUMERIC:
+        train_df[col] = pd.to_numeric(train_df[col], errors="coerce").fillna(-1)
+        test_df[col] = pd.to_numeric(test_df[col], errors="coerce").fillna(-1)
+
+    return train_df, test_df
+
+
+@st.cache_resource(show_spinner="Training model...")
+def train_model(algo_name, _algo, _train_df):
+    model = _algo["build"]()
+    model.fit(_train_df[ML_FEATURES], _train_df[ML_TARGET])
+    return model
+
+
+@st.cache_resource
+def train_baseline(_train_df):
+    dummy = DummyClassifier(strategy="most_frequent")
+    dummy.fit(_train_df[ML_FEATURES], _train_df[ML_TARGET])
+    return dummy
+
+
+def _score(model, X, y):
+    pred = model.predict(X)
+    return (
+        accuracy_score(y, pred),
+        f1_score(y, pred, average="weighted", zero_division=0),
+        pred,
+    )
+
+
+def render_ml_section(df, algo_name, filtered_index):
+    """Train (cached) and display results for one algorithm.
+
+    df              : the full dataframe
+    algo_name       : name of the algorithm (key of ALGORITHMS)
+    filtered_index  : index of rows that match the sidebar filters
+    """
+    algo = ALGORITHMS[algo_name]
+    train_df, test_df = prepare_data(df)
+    model = train_model(algo_name, algo, train_df)
+    dummy = train_baseline(train_df)
+
+    sel_idx = test_df.index.intersection(filtered_index)
+
+    if len(sel_idx) == 0:
+        st.warning("No held-out test records match the current filters.")
+    else:
+        X = test_df.loc[sel_idx, ML_FEATURES]
+        y = test_df.loc[sel_idx, ML_TARGET]
+        accuracy, weighted_f1, predictions = _score(model, X, y)
+
+        st.markdown(f"#### {algo_name}: results for current dashboard selection")
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Test records", f"{len(sel_idx):,}")
+        m2.metric("Accuracy", f"{accuracy * 100:.2f}%")
+        m3.metric("Weighted F1 Score", f"{weighted_f1:.2f}")
+        st.caption(
+            "Metrics are calculated only on held-out test records "
+            "matching the current dashboard filters."
+        )
+
+        base_acc = accuracy_score(y, dummy.predict(X))
+        st.caption(
+            f"Baseline (always predict the most common attack type): {base_acc * 100:.2f}%  "
+            f"→  model gain: {(accuracy - base_acc) * 100:+.1f} points"
+        )
+
+        # Confusion matrix
+        labels = [c for c in model.classes_ if c in set(y) or c in set(predictions)]
+        cm = confusion_matrix(y, predictions, labels=labels, normalize="true")
+        cm = np.nan_to_num(cm)
+        fig_cm = px.imshow(
+            cm, x=labels, y=labels, text_auto=".2f",
+            color_continuous_scale="Blues", aspect="auto", height=550,
+            labels=dict(x="Predicted", y="Actual", color="Share"),
+        )
+        st.markdown("#### Confusion matrix (each row sums to 1)")
+        st.plotly_chart(fig_cm, use_container_width=True)
+
+        # Per-class report
+        rep = classification_report(
+            y, predictions, labels=labels, output_dict=True, zero_division=0
+        )
+        st.markdown("#### Per-attack-type precision, recall and F1")
+        st.dataframe(pd.DataFrame(rep).T.round(2), use_container_width=True)
+
+        # Feature importance (only for algorithms that provide it)
+        if hasattr(model, "feature_importances_"):
+            imp = pd.Series(model.feature_importances_, index=ML_FEATURES).sort_values()
+            fig_imp = px.bar(imp, orientation="h", height=300,
+                             labels=dict(value="Importance", index="Feature"))
+            fig_imp.update_layout(showlegend=False)
+            st.markdown("#### Which features matter most")
+            st.plotly_chart(fig_imp, use_container_width=True)
+
+        # Compare all algorithms
+        if len(ALGORITHMS) > 1:
+            if st.checkbox("Compare all algorithms on this selection"):
+                rows = [{"Algorithm": "Baseline (most common)",
+                         "Accuracy %": round(base_acc * 100, 2), "Weighted F1": None}]
+                for name, mod in ALGORITHMS.items():
+                    mdl = train_model(name, mod, train_df)
+                    acc, f1, _ = _score(mdl, X, y)
+                    rows.append({"Algorithm": name,
+                                 "Accuracy %": round(acc * 100, 2),
+                                 "Weighted F1": round(f1, 3)})
+                st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+    with st.expander("ℹ️ Model details"):
+        st.markdown(algo["description"])
+        st.markdown("""
+- **Task:** multi-class classification of the **attack type** of an incident
+- **Features:** Year, Month, Country, Region, Target type, Weapon type
+- **Encoding:** ordinal encoding for categorical columns (unseen categories → -1)
+- **Data:** incidents with an unknown attack type are removed
+- **Split:** 80/20 stratified train/test, fixed seed (42), same split for every algorithm
+- **Evaluation:** only on held-out test records matching the current sidebar filters
+- **Note:** weapon type is a strong clue for attack type, so this is classification from incident context, not forecasting
+""")
+# ML-HELPERS-END
+
+# ------------------------------------------------------------
 # TABS
 # ------------------------------------------------------------
 tab_over, tab_map, tab_break, tab_ml, tab_data = st.tabs(
@@ -183,7 +336,9 @@ tab_over, tab_map, tab_break, tab_ml, tab_data = st.tabs(
 )
 
 
-# ---------------- Overview ----------------
+# ============================================================
+# TAB 1: OVERVIEW
+# ============================================================
 with tab_over:
     st.subheader("💡 Key Insights")
 
@@ -193,12 +348,10 @@ with tab_over:
     top_country = fdf["Country"].value_counts().idxmax()
 
     a, b, c = st.columns(3)
-    a.metric("Peak incident year", peak_year,
-             f"{peak_count:,} incidents")
+    a.metric("Peak incident year", peak_year, f"{peak_count:,} incidents")
     b.metric("Most common attack type", top_attack)
     c.metric("Country with most incidents", top_country)
 
-    c1, c2 = st.columns(2)
     c1, c2 = st.columns(2)
 
     by_year = fdf.groupby("Year").size().reset_index(name="Incidents")
@@ -222,154 +375,66 @@ with tab_over:
                  orientation="h", title="Incidents by region")
     c4.plotly_chart(fig, use_container_width=True)
 
-# ---------------- Map ----------------
-# ---------------- Map ----------------
+
+# ============================================================
+# TAB 2: MAP
+# ============================================================
 with tab_map:
-    st.subheader("🌍 Interactive Incident Map")
+    st.subheader("🗺️ Interactive Incident Map")
+    view = st.radio(
+        "Choose view",
+        ["Density Map", "Incident Points", "Country Summary"],
+        horizontal=True,
+    )
 
-    geo = fdf.dropna(subset=["Latitude", "Longitude"]).copy()
+    geo = fdf.dropna(subset=["Latitude", "Longitude"])
 
-    # Remove invalid geographic coordinates
-    geo = geo[
-        geo["Latitude"].between(-90, 90)
-        & geo["Longitude"].between(-180, 180)
-    ]
-
-    if geo.empty:
-        st.info("No valid geographic coordinates for the selected filters.")
+    if view != "Country Summary" and geo.empty:
+        st.warning("No incidents with map coordinates match the current filters.")
     else:
-        map_view = st.radio(
-            "Choose map view",
-            ["Density Map", "Incident Points", "Country Summary"],
-            horizontal=True,
-        )
-
-        if map_view == "Density Map":
-            st.caption(
-                "Color intensity represents the concentration of "
-                "recorded incident locations, not the severity of events."
-            )
-
+        if view == "Density Map":
+            # weight = deaths + 1, so every incident counts and deadly ones count more
+            geo = geo.assign(weight=geo["Killed"].fillna(0) + 1)
             fig = px.density_map(
-                geo,
-                lat="Latitude",
-                lon="Longitude",
-                radius=12,
+                geo, lat="Latitude", lon="Longitude", z="weight", radius=8,
+                center=dict(lat=20, lon=30), zoom=1.3, height=620,
+                map_style="open-street-map", color_continuous_scale="YlOrRd",
+            )
+
+        elif view == "Incident Points":
+            n = st.slider("Points to plot", 1000, 10000, 5000, step=1000)
+            sample = geo.sample(min(n, len(geo)), random_state=42)
+            st.caption(
+                f"Showing a random sample of {len(sample):,} of {len(geo):,} incidents for speed."
+            )
+            fig = px.scatter_map(
+                sample, lat="Latitude", lon="Longitude", color="AttackType",
                 hover_name="Country",
-                hover_data={
-                    "Year": True,
-                    "AttackType": True,
-                    "Killed": True,
-                    "Wounded": True,
-                    "Latitude": False,
-                    "Longitude": False,
-                },
-                zoom=0,
-                map_style="carto-positron",
-                title="Historical Incident Density",
-                height=600,
+                hover_data={"Year": True, "Killed": True,
+                            "Latitude": False, "Longitude": False},
+                zoom=1.3, height=620, map_style="open-street-map", opacity=0.7,
             )
 
-            st.plotly_chart(fig, use_container_width=True)
-
-        elif map_view == "Incident Points":
-            max_pts = 5000
-
-            sample = (
-                geo.sample(max_pts, random_state=42)
-                if len(geo) > max_pts
-                else geo
-            )
-
-            if len(geo) > max_pts:
-                st.caption(
-                    f"Displaying {max_pts:,} sampled incidents "
-                    f"out of {len(geo):,} valid locations."
-                )
-
-            fig = px.scatter_geo(
-                sample,
-                lat="Latitude",
-                lon="Longitude",
-                color="Region",
-                hover_name="Country",
-                hover_data={
-                    "Year": True,
-                    "AttackType": True,
-                    "Killed": True,
-                    "Wounded": True,
-                    "Latitude": False,
-                    "Longitude": False,
-                },
-                projection="natural earth",
-                title="Individual Incident Locations",
-                height=600,
-            )
-
-            st.plotly_chart(fig, use_container_width=True)
-
-        else:
-            country_summary = (
-                geo.groupby("Country")
-                .agg(
-                    Incidents=("Year", "size"),
-                    Killed=("Killed", "sum"),
-                    Wounded=("Wounded", "sum"),
-                    Latitude=("Latitude", "mean"),
-                    Longitude=("Longitude", "mean"),
-                )
+        else:  # Country Summary
+            by_c = (
+                fdf.groupby("Country")
+                .agg(incidents=("Country", "size"), killed=("Killed", "sum"))
                 .reset_index()
             )
-
-            st.caption(
-                "Each marker represents a country's average recorded "
-                "incident coordinates. It is not a country boundary map."
+            fig = px.choropleth(
+                by_c, locations="Country", locationmode="country names",
+                color="incidents", hover_data=["killed"],
+                color_continuous_scale="Reds", height=620,
             )
+            fig.update_geos(showcountries=True, showframe=False)
 
-            fig = px.scatter_geo(
-                country_summary,
-                lat="Latitude",
-                lon="Longitude",
-                size="Incidents",
-                color="Incidents",
-                hover_name="Country",
-                hover_data={
-                    "Incidents": True,
-                    "Killed": True,
-                    "Wounded": True,
-                    "Latitude": False,
-                    "Longitude": False,
-                },
-                projection="natural earth",
-                title="Country-wise Incident Summary",
-                size_max=35,
-                height=600,
-            )
-
-            st.plotly_chart(fig, use_container_width=True)
-    geo = fdf.dropna(subset=["Latitude", "Longitude"])
-    if geo.empty:
-        st.info("No latitude/longitude data available for the current selection.")
-    else:
-        max_pts = 5000
-        sample = geo.sample(max_pts, random_state=42) if len(geo) > max_pts else geo
-        if len(geo) > max_pts:
-            st.caption(f"Showing a random sample of {max_pts:,} of {len(geo):,} incidents for speed.")
-        fig = px.scatter_geo(
-            sample,
-            lat="Latitude",
-            lon="Longitude",
-            color="Region",
-            hover_name="Country",
-            hover_data={"Year": True, "AttackType": True, "Killed": True,
-                        "Latitude": False, "Longitude": False},
-            projection="natural earth",
-            title="Incident locations",
-        )
-        fig.update_layout(height=600, margin=dict(l=0, r=0, t=40, b=0))
+        fig.update_layout(margin=dict(l=0, r=0, t=0, b=0))
         st.plotly_chart(fig, use_container_width=True)
 
-# ---------------- Breakdowns ----------------
+
+# ============================================================
+# TAB 3: BREAKDOWNS
+# ============================================================
 with tab_break:
     c1, c2 = st.columns(2)
 
@@ -400,24 +465,22 @@ with tab_break:
                      orientation="h", title="Most active groups")
         c4.plotly_chart(fig, use_container_width=True)
 
-# ---------------- ML Analysis ----------------
 
-
+# ============================================================
+# TAB 4: ML ANALYSIS
+# ============================================================
 with tab_ml:
+    # ---------- Part A: Country event analysis ----------
     st.subheader("🤖 Country Event Analysis")
     st.caption(
         "Compare historical incident patterns and identify unusual "
         "years in the selected countries."
     )
 
-    from sklearn.ensemble import IsolationForest
-
     countries = sorted(fdf["Country"].unique())
 
     if len(countries) < 2:
-        st.warning(
-            "Please select at least two countries in the sidebar."
-        )
+        st.warning("Please select at least two countries in the sidebar.")
     else:
         # 1. Country summary cards
         summary = (
@@ -430,18 +493,12 @@ with tab_ml:
             .reindex(countries)
             .reset_index()
         )
-
-        summary["Casualties"] = (
-            summary["Killed"] + summary["Wounded"]
-        )
+        summary["Casualties"] = summary["Killed"] + summary["Wounded"]
 
         st.subheader("Country Overview")
-
         cols = st.columns(len(countries))
-
         for i, country in enumerate(countries):
             row = summary[summary["Country"] == country].iloc[0]
-
             with cols[i]:
                 st.metric("Country", country)
                 st.metric("Total incidents", f"{int(row['Incidents']):,}")
@@ -452,355 +509,187 @@ with tab_ml:
 
         # 2. Compare yearly incident trends
         st.subheader("📈 Yearly Incident Comparison")
-
         yearly = (
             fdf.groupby(["Year", "Country"])
             .size()
             .reset_index(name="Incidents")
         )
-
         fig = px.line(
-            yearly,
-            x="Year",
-            y="Incidents",
-            color="Country",
-            markers=True,
-            title="Incidents per Year by Country",
-            template="plotly_dark",
+            yearly, x="Year", y="Incidents", color="Country", markers=True,
+            title="Incidents per Year by Country", template="plotly_dark",
         )
-
-        fig.update_layout(
-            height=430,
-            hovermode="x unified",
-            legend_title_text="Country",
-        )
-
+        fig.update_layout(height=430, hovermode="x unified", legend_title_text="Country")
         st.plotly_chart(fig, use_container_width=True)
 
         # 3. Compare casualties
         st.subheader("📊 Casualty Comparison")
-
         casualty_data = summary.melt(
             id_vars="Country",
             value_vars=["Killed", "Wounded"],
             var_name="Category",
             value_name="Total",
         )
-
         fig = px.bar(
-            casualty_data,
-            x="Country",
-            y="Total",
-            color="Category",
-            barmode="group",
-            text_auto=",",
-            title="Total Recorded Fatalities and Injuries",
-            template="plotly_dark",
+            casualty_data, x="Country", y="Total", color="Category",
+            barmode="group", text_auto=",",
+            title="Total Recorded Fatalities and Injuries", template="plotly_dark",
         )
-
         fig.update_layout(height=400)
+        st.plotly_chart(fig, use_container_width=True)
+        st.divider()
 
+        # 4. Attack type vs weapon category
+        st.subheader("📊 Attack Type and Weapon Category Analysis")
+        st.caption(
+            "Explore historical incident counts across attack types "
+            "and weapon categories."
+        )
+        weapon_attack = (
+            fdf.groupby(["AttackType", "Weapon"])
+            .size()
+            .reset_index(name="Incidents")
+        )
+        fig = px.bar(
+            weapon_attack, x="Incidents", y="AttackType", color="Weapon",
+            orientation="h", barmode="stack",
+            title="Attack Types by Weapon Category",
+            labels={
+                "Incidents": "Number of Incidents",
+                "AttackType": "Attack Type",
+                "Weapon": "Weapon Category",
+            },
+        )
+        fig.update_layout(height=550, template="plotly_white", legend_title="Weapon Category")
         st.plotly_chart(fig, use_container_width=True)
 
-        # 4. ML anomaly detection on annual incident counts
-        st.subheader("🧠 ML-Based Historical Anomaly Detection")
+    # ---------- Part B: Packed bubble chart ----------
+    st.divider()
+    st.subheader("🌍 Most Affected Countries by Attack Type")
+    st.caption("The chart follows the Attack Type filter selected in the dashboard sidebar.")
 
-        st.write(
-            "Isolation Forest identifies years with unusual incident "
-            "counts compared with the historical pattern of each country."
+    bubble_data = (
+        fdf.groupby(["Country", "AttackType"])
+        .agg(Incidents=("Year", "size"), Casualties=("Casualties", "sum"))
+        .reset_index()
+        .sort_values("Incidents", ascending=False)
+        .head(40)
+    )
+
+    if not bubble_data.empty:
+        # Unique identity for each country + attack type
+        bubble_data["BubbleID"] = bubble_data["Country"] + " | " + bubble_data["AttackType"]
+
+        circle_input = [
+            {"id": row["BubbleID"], "datum": int(row["Incidents"])}
+            for _, row in bubble_data.iterrows()
+        ]
+
+        circles = circlify.circlify(
+            circle_input,
+            show_enclosure=False,
+            target_enclosure=circlify.Circle(x=0, y=0, r=1),
         )
 
-        start_year, end_year = year_range
-        all_years = list(range(start_year, end_year + 1))
+        lookup = bubble_data.set_index("BubbleID")
 
-        anomaly_results = []
+        attack_colors = px.colors.qualitative.Bold
+        attack_types_in_chart = sorted(bubble_data["AttackType"].unique())
+        color_map = {
+            attack: attack_colors[i % len(attack_colors)]
+            for i, attack in enumerate(attack_types_in_chart)
+        }
 
-        for country in countries:
-            country_data = fdf[fdf["Country"] == country]
+        fig_bubble = go.Figure()
 
-            counts = (
-                country_data.groupby("Year")
-                .size()
-                .reindex(all_years, fill_value=0)
+        for circle in circles:
+            bubble_id = circle.ex["id"]
+            details = lookup.loc[bubble_id]
+            country = details["Country"]
+            attack = details["AttackType"]
+
+            fig_bubble.add_shape(
+                type="circle",
+                x0=circle.x - circle.r, y0=circle.y - circle.r,
+                x1=circle.x + circle.r, y1=circle.y + circle.r,
+                fillcolor=color_map[attack],
+                line=dict(color="white", width=2),
             )
 
-            if len(counts) < 8:
-                continue
-
-            model = IsolationForest(
-                n_estimators=100,
-                contamination=0.10,
-                random_state=42,
+            fig_bubble.add_annotation(
+                x=circle.x, y=circle.y, text=country, showarrow=False,
+                font=dict(size=9, color="white"),
             )
 
-            labels = model.fit_predict(
-                counts.to_numpy().reshape(-1, 1)
-            )
-
-            for year, count, label in zip(
-                all_years, counts.to_numpy(), labels
-            ):
-                anomaly_results.append({
-                    "Country": country,
-                    "Year": year,
-                    "Incidents": int(count),
-                    "Pattern": (
-                        "Unusual year" if label == -1
-                        else "Within usual pattern"
+            fig_bubble.add_trace(
+                go.Scatter(
+                    x=[circle.x], y=[circle.y],
+                    mode="markers",
+                    marker=dict(size=25, opacity=0.01),
+                    customdata=[[
+                        country, attack,
+                        int(details["Incidents"]), int(details["Casualties"]),
+                    ]],
+                    hovertemplate=(
+                        "<b>%{customdata[0]}</b><br>"
+                        "Attack Type: %{customdata[1]}<br>"
+                        "Incidents: %{customdata[2]}<br>"
+                        "Casualties: %{customdata[3]}"
+                        "<extra></extra>"
                     ),
-                })
-
-        if anomaly_results:
-            anomalies = pd.DataFrame(anomaly_results)
-
-            fig = px.scatter(
-                anomalies,
-                x="Year",
-                y="Incidents",
-                color="Pattern",
-                symbol="Pattern",
-                facet_row="Country",
-                hover_data=["Country", "Year", "Incidents", "Pattern"],
-                title="Years with Unusual Incident Counts",
-                color_discrete_map={
-                    "Unusual year": "#ff6b6b",
-                    "Within usual pattern": "#43c6ac",
-                },
-                template="plotly_dark",
-            )
-
-            fig.update_layout(height=500)
-
-            st.plotly_chart(fig, use_container_width=True)
-
-            unusual = anomalies[
-                anomalies["Pattern"] == "Unusual year"
-            ]
-
-            st.markdown("**Detected unusual years**")
-
-            if unusual.empty:
-                st.info(
-                    "No unusual years were flagged by this model "
-                    "for the selected data."
+                    showlegend=False,
                 )
-            else:
-                st.dataframe(
-                    unusual.sort_values(["Country", "Year"]),
-                    use_container_width=True,
-                    hide_index=True,
+            )
+
+        # Legend for attack types
+        for attack, color in color_map.items():
+            fig_bubble.add_trace(
+                go.Scatter(
+                    x=[None], y=[None], mode="markers",
+                    marker=dict(size=12, color=color), name=attack,
                 )
-
-            st.caption(
-                "These are statistical anomalies in historical annual "
-                "incident counts, not predictions of future attacks. "
-                "Results depend on the selected filters and model settings."
             )
 
-        else:
-            st.info(
-                "Select a year range covering at least eight years "
-                "to enable anomaly detection."
-            )
-# ---------------- Data ----------------
+        fig_bubble.update_layout(
+            title="Country-wise Incidents Across Selected Attack Types",
+            height=750,
+            template="plotly_white",
+            xaxis=dict(visible=False, range=[-1.05, 1.05]),
+            yaxis=dict(visible=False, range=[-1.05, 1.05], scaleanchor="x", scaleratio=1),
+            margin=dict(l=20, r=20, t=60, b=20),
+            legend_title="Attack Type",
+        )
+        st.plotly_chart(fig_bubble, use_container_width=True)
+        st.caption(
+            "Bubble size represents incident count. "
+            "Bubble colour represents attack type. "
+            "Hover for country-wise details."
+        )
+    else:
+        st.warning("No records match the current dashboard filters.")
+
+    # ---------- Part C: Attack-type classification (choose an algorithm) ----------
+    st.divider()
+    st.subheader("🌲 Attack Type Classification")
+
+    algo_name = st.selectbox("Choose algorithm", list(ALGORITHMS.keys()))
+
+    ml_filter_mask = (
+        df["Year"].between(year_range[0], year_range[1])
+        & df["Region"].isin(sel_regions)
+        & df["AttackType"].isin(sel_attacks)
+    )
+    if sel_countries:
+        ml_filter_mask &= df["Country"].isin(sel_countries)
+
+    render_ml_section(df, algo_name, df.index[ml_filter_mask])
+
+
+# ============================================================
+# TAB 5: DATA
+# ============================================================
 with tab_data:
-    cols = ["Year", "Month", "Country", "Region", "AttackType", "Target",
-            "Weapon", "Group", "Killed", "Wounded"]
-    st.dataframe(fdf[cols].head(1000), use_container_width=True)
-    st.download_button(
-        "⬇️ Download filtered data (CSV)",
-        fdf[cols].to_csv(index=False).encode("utf-8"),
-        file_name="filtered_terrorism_data.csv",
-        mime="text/csv",
-    )
-    # ============================================================
-# ============================================================
-# STEP 20: DYNAMIC MACHINE LEARNING EVALUATION
-# ============================================================
-
-st.divider()
-# ============================================================
-# PREPARE DATA FOR RANDOM FOREST CLASSIFICATION
-# ============================================================
-
-from sklearn.preprocessing import OrdinalEncoder
-
-ml_features = [
-    "Year",
-    "Month",
-    "Country",
-    "Region",
-    "Target",
-    "Weapon",
-]
-
-ml_target = "AttackType"
-
-ml_df = df[ml_features + [ml_target]].copy()
-
-# Remove rows without a target
-ml_df = ml_df[
-    ml_df[ml_target].notna()
-    & (ml_df[ml_target] != "Unknown")
-].copy()
-
-# Fixed 80/20 split
-train_index, test_index = train_test_split(
-    ml_df.index,
-    test_size=0.20,
-    random_state=42,
-    stratify=ml_df[ml_target],
-)
-
-train_df = ml_df.loc[train_index].copy()
-test_df = ml_df.loc[test_index].copy()
-
-categorical_features = [
-    "Country",
-    "Region",
-    "Target",
-    "Weapon",
-]
-
-numeric_features = [
-    "Year",
-    "Month",
-]
-
-# ------------------------------------------------------------
-# Encode categorical columns
-# ------------------------------------------------------------
-
-encoder = OrdinalEncoder(
-    handle_unknown="use_encoded_value",
-    unknown_value=-1,
-)
-
-train_df[categorical_features] = encoder.fit_transform(
-    train_df[categorical_features]
-)
-
-test_df[categorical_features] = encoder.transform(
-    test_df[categorical_features]
-)
-
-# Make numeric columns safe
-for column in numeric_features:
-    train_df[column] = pd.to_numeric(
-        train_df[column],
-        errors="coerce",
-    ).fillna(-1)
-
-    test_df[column] = pd.to_numeric(
-        test_df[column],
-        errors="coerce",
-    ).fillna(-1)
-
-X_train = train_df[ml_features]
-y_train = train_df[ml_target]
-
-X_test = test_df[ml_features]
-y_test = test_df[ml_target]
-
-# ------------------------------------------------------------
-# Train Random Forest
-# ------------------------------------------------------------
-
-@st.cache_resource
-def train_random_forest(X_train, y_train):
-
-    model = RandomForestClassifier(
-        n_estimators=100,
-        random_state=42,
-        n_jobs=-1,
-        class_weight="balanced",
-    )
-
-    model.fit(X_train, y_train)
-
-    return model
-
-
-model = train_random_forest(
-    X_train,
-    y_train,
-)
-
-# ============================================================
-# EVALUATE ONLY RECORDS MATCHING CURRENT DASHBOARD FILTERS
-# ============================================================
-
-ml_filter_mask = (
-    df["Year"].between(year_range[0], year_range[1])
-    & df["Region"].isin(sel_regions)
-    & df["AttackType"].isin(sel_attacks)
-)
-
-if sel_countries:
-    ml_filter_mask &= df["Country"].isin(sel_countries)
-
-filtered_indices = df.index[ml_filter_mask]
-
-selected_test_index = test_df.index.intersection(
-    filtered_indices
-)
-
-if len(selected_test_index) == 0:
-
-    st.warning(
-        "No held-out test records match the current filters."
-    )
-
-else:
-
-    filtered_X_test = test_df.loc[
-        selected_test_index,
-        ml_features,
-    ]
-
-    filtered_y_test = test_df.loc[
-        selected_test_index,
-        ml_target,
-    ]
-
-    predictions = model.predict(
-        filtered_X_test
-    )
-
-    accuracy = accuracy_score(
-        filtered_y_test,
-        predictions,
-    )
-
-    weighted_f1 = f1_score(
-        filtered_y_test,
-        predictions,
-        average="weighted",
-        zero_division=0,
-    )
-
-    st.subheader(
-        "Results for Current Dashboard Selection"
-    )
-
-    m1, m2, m3 = st.columns(3)
-
-    m1.metric(
-        "Test records",
-        f"{len(selected_test_index):,}",
-    )
-
-    m2.metric(
-        "Accuracy",
-        f"{accuracy * 100:.2f}%",
-    )
-
-    m3.metric(
-        "Weighted F1 Score",
-        f"{weighted_f1:.2f}",
-    )
-
-    st.caption(
-        "Metrics are calculated only on held-out test records "
-        "matching the current dashboard filters."
-    )
+    st.subheader("🗂️ Filtered Data")
+    show_cols = ["Year", "Month", "Country", "Region", "AttackType",
+                 "Target", "Weapon", "Group", "Killed", "Wounded"]
+    st.caption(f"Showing the first 5,000 of {len(fdf):,} records matching the current filters.")
+    st.dataframe(fdf[show_cols].head(5000), use_container_width=True)
